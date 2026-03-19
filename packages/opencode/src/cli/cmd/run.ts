@@ -262,9 +262,9 @@ export const RunCommand = cmd({
       })
       .option("format", {
         type: "string",
-        choices: ["default", "json"],
+        choices: ["default", "json", "claude-json"],
         default: "default",
-        describe: "format: default (formatted) or json (raw JSON events)",
+        describe: "format: default (formatted), json (raw JSON events), or claude-json (Claude Code-compatible JSON)",
       })
       .option("file", {
         alias: ["f"],
@@ -438,6 +438,20 @@ export const RunCommand = cmd({
         return false
       }
 
+      // claude-json state — mirrors Claude Code's --output-format stream-json
+      const claudeState = {
+        totalCost: 0,
+        turns: 0,
+        startTime: Date.now(),
+        stepTexts: [] as string[],
+        stepTools: [] as ToolPart[],
+        lastText: "",
+      }
+
+      function claudeEmit(obj: Record<string, unknown>) {
+        process.stdout.write(JSON.stringify({ session_id: sessionID, ...obj }) + EOL)
+      }
+
       const events = await sdk.event.subscribe()
       let error: string | undefined
 
@@ -449,6 +463,7 @@ export const RunCommand = cmd({
             event.type === "message.updated" &&
             event.properties.info.role === "assistant" &&
             args.format !== "json" &&
+            args.format !== "claude-json" &&
             toggles.get("start") !== true
           ) {
             UI.empty()
@@ -463,6 +478,10 @@ export const RunCommand = cmd({
 
             if (part.type === "tool" && (part.state.status === "completed" || part.state.status === "error")) {
               if (emit("tool_use", { part })) continue
+              if (args.format === "claude-json") {
+                claudeState.stepTools.push(part)
+                continue
+              }
               if (part.state.status === "completed") {
                 tool(part)
                 continue
@@ -478,7 +497,8 @@ export const RunCommand = cmd({
               part.type === "tool" &&
               part.tool === "task" &&
               part.state.status === "running" &&
-              args.format !== "json"
+              args.format !== "json" &&
+              args.format !== "claude-json"
             ) {
               if (toggles.get(part.id) === true) continue
               task(props<typeof TaskTool>(part))
@@ -487,14 +507,85 @@ export const RunCommand = cmd({
 
             if (part.type === "step-start") {
               if (emit("step_start", { part })) continue
+              if (args.format === "claude-json") {
+                claudeState.stepTexts = []
+                claudeState.stepTools = []
+                continue
+              }
             }
 
             if (part.type === "step-finish") {
               if (emit("step_finish", { part })) continue
+              if (args.format === "claude-json") {
+                claudeState.turns++
+                claudeState.totalCost += part.cost
+
+                // Build content blocks for this step's assistant message
+                const content: Record<string, unknown>[] = []
+                for (const text of claudeState.stepTexts) {
+                  content.push({ type: "text", text })
+                }
+                for (const toolPart of claudeState.stepTools) {
+                  const state = toolPart.state
+                  content.push({
+                    type: "tool_use",
+                    id: toolPart.id,
+                    name: toolPart.tool,
+                    input: "input" in state ? state.input : {},
+                  })
+                }
+
+                if (content.length > 0) {
+                  claudeEmit({
+                    type: "assistant",
+                    message: {
+                      role: "assistant",
+                      content,
+                      usage: {
+                        input_tokens: part.tokens.input,
+                        output_tokens: part.tokens.output,
+                      },
+                    },
+                  })
+                }
+
+                // Emit tool_use + tool_result pairs
+                for (const toolPart of claudeState.stepTools) {
+                  const state = toolPart.state
+                  claudeEmit({
+                    type: "tool_use",
+                    tool_use_id: toolPart.id,
+                    tool_name: toolPart.tool,
+                    tool_input: "input" in state ? state.input : {},
+                  })
+                  const isError = state.status === "error"
+                  claudeEmit({
+                    type: "tool_result",
+                    tool_use_id: toolPart.id,
+                    content: isError
+                      ? "error" in state
+                        ? String(state.error)
+                        : "error"
+                      : "output" in state
+                        ? String(state.output)
+                        : "",
+                    is_error: isError,
+                  })
+                }
+
+                if (claudeState.stepTexts.length > 0) {
+                  claudeState.lastText = claudeState.stepTexts[claudeState.stepTexts.length - 1]
+                }
+                continue
+              }
             }
 
             if (part.type === "text" && part.time?.end) {
               if (emit("text", { part })) continue
+              if (args.format === "claude-json") {
+                if (part.text.trim()) claudeState.stepTexts.push(part.text.trim())
+                continue
+              }
               const text = part.text.trim()
               if (!text) continue
               if (!process.stdout.isTTY) {
@@ -508,6 +599,7 @@ export const RunCommand = cmd({
 
             if (part.type === "reasoning" && part.time?.end && args.thinking) {
               if (emit("reasoning", { part })) continue
+              if (args.format === "claude-json") continue
               const text = part.text.trim()
               if (!text) continue
               const line = `Thinking: ${text}`
@@ -538,6 +630,17 @@ export const RunCommand = cmd({
             event.properties.sessionID === sessionID &&
             event.properties.status.type === "idle"
           ) {
+            if (args.format === "claude-json") {
+              claudeEmit({
+                type: "result",
+                subtype: error ? "error" : "success",
+                result: claudeState.lastText,
+                total_cost_usd: claudeState.totalCost,
+                duration_ms: Date.now() - claudeState.startTime,
+                num_turns: claudeState.turns,
+                is_error: !!error,
+              })
+            }
             break
           }
 
@@ -624,6 +727,15 @@ export const RunCommand = cmd({
         UI.error("Session not found")
         process.exit(1)
       }
+
+      if (args.format === "claude-json") {
+        claudeEmit({
+          type: "system",
+          subtype: "init",
+          model: args.model ?? "unknown",
+        })
+      }
+
       await share(sdk, sessionID)
 
       loop().catch((e) => {
